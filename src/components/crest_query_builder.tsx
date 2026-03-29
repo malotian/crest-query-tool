@@ -262,6 +262,49 @@ const FIELD_SUGGESTIONS=[
 ];
 const FS=FIELD_SUGGESTIONS.filter((v,i,a)=>a.findIndex(x=>x.path===v.path)===i);
 
+// ── Static well-known paths used for pre-building search index ──────────────
+// Unique flat paths from both CATALOG filter paths and FIELD_SUGGESTIONS.
+const KNOWN_PATHS: string[] = [...new Set([
+  ...CATALOG.flatMap(g=>g.filters.map((f:any)=>f.path.replace(/^\//,"").replace(/\//g,"."))),
+  ...FS.map(f=>f.path.replace(/^\//,"").replace(/\//g,"."))
+])];
+
+// Pull a nested value from an object using dot notation or slash notation.
+function getNested(obj:any, path:string):any{
+  if(!obj||!path) return undefined;
+  const parts = path.replace(/^\//,"").replace(/\//g,".").split(".");
+  let cur = obj;
+  for(const p of parts){
+    if(cur==null||typeof cur!=="object") return undefined;
+    cur = cur[p];
+  }
+  return cur;
+}
+
+// Cache: per results array → parallel array of compact lowercase search strings.
+// Built once when results change, used for every keystroke during filtering.
+const _searchIndexCache = new WeakMap<object, string[]>();
+function getSearchIndex(results: any[]): string[] {
+  if(_searchIndexCache.has(results)) return _searchIndexCache.get(results)!;
+  const idx = results.map(item=>{
+    const parts: string[] = [];
+    // always include source and top-level timestamp
+    if(item.source) parts.push(String(item.source));
+    if(item.timestamp) parts.push(String(item.timestamp));
+    // include all known deep field values
+    for(const path of KNOWN_PATHS){
+      const v = getNested(item, path);
+      if(v!=null){
+        if(Array.isArray(v)) parts.push(...v.map(String));
+        else parts.push(String(v));
+      }
+    }
+    return parts.join(" ").toLowerCase();
+  });
+  _searchIndexCache.set(results, idx);
+  return idx;
+}
+
 // ── Tree helpers ───────────────────────────────────────────────────────────
 let _gid = 4000;
 const uid = (): string => String(++_gid);
@@ -554,7 +597,6 @@ function SaveModal({onClose,onLoad,currentState}){
 }
 
 // ── Response Viewer helpers ────────────────────────────────────────────────
-function getNested(obj,path){return path.split(".").reduce((o,k)=>(o!=null?o[k]:undefined),obj);}
 
 function EvBadges({item}){
   const p=item.payload||item;
@@ -580,82 +622,69 @@ function EvBadges({item}){
 }
 
 // ── Response Viewer ────────────────────────────────────────────────────────
-function extractPaths(obj:any, prefix="", depth=0):string[]{
-  if(depth>5||!obj||typeof obj!=="object") return [];
-  return Object.keys(obj).flatMap(k=>{
-    const path=prefix?prefix+"."+k:k;
-    const val=obj[k];
-    if(val&&typeof val==="object"&&!Array.isArray(val)) return[path,...extractPaths(val,path,depth+1)];
-    return[path];
-  });
-}
 
 function applyFilter(fText:string, results:any[], opts?:{caseSensitive?:boolean,wholeWord?:boolean,useRegex?:boolean}):any[]{
   const caseSensitive = !!opts?.caseSensitive;
   const wholeWord = !!opts?.wholeWord;
   const useRegex = !!opts?.useRegex;
   if(!fText.trim()) return results;
-  const parts=fText.trim().split(/\s+/);
-  const hasEq=parts.some(p=>p.includes("="));
-  if(hasEq){
-    return results.filter((item:any)=>parts.every(part=>{
-      const ei=part.indexOf("=");
-      if(ei===-1){
-        // normal term: respect wholeWord/case
-        const target=JSON.stringify(item);
-        if(wholeWord){
-          const esc=part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-          const re=new RegExp("\\b"+esc+"\\b", caseSensitive?"":"i");
-          return re.test(target);
-        }
-        return caseSensitive?target.includes(part):target.toLowerCase().includes(part.toLowerCase());
-      }
-      const field=part.slice(0,ei);const val=part.slice(ei+1);
-      if(!field) return true;
-      const actual=getNested(item,field);
-      if(actual==null) return false;
-      if(!val) return true;
-      if(wholeWord){
-        const esc=val.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-        const re=new RegExp("^"+esc+"$", caseSensitive?"":"i");
-        return re.test(String(actual));
-      }
-      return caseSensitive?String(actual).includes(val):String(actual).toLowerCase().includes(val.toLowerCase());
-    }));
+
+  // Pre-built search index — built once per results array via WeakMap cache.
+  // Searching against a compact flat string is ~10x faster than JSON.stringify per call.
+  const idx = getSearchIndex(results);
+
+  const parts = fText.trim().split(/\s+/);
+
+  // Build regex for each term up front to avoid recompilation per item.
+  function makeRe(term: string, full = false): RegExp {
+    const esc = term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const pat = full ? '^'+esc+'$' : (wholeWord ? '\\b'+esc+'\\b' : esc);
+    return new RegExp(pat, caseSensitive ? '' : 'i');
   }
-  if(parts.length>1){
-    return results.filter((item:any)=>{
-      const target=JSON.stringify(item);
-      return parts.every(w=>{
-        if(wholeWord){
-          const esc=w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-          const re=new RegExp("\\b"+esc+"\\b", caseSensitive?"":"i");
-          return re.test(target);
-        }
-        return caseSensitive?target.includes(w):target.toLowerCase().includes(w.toLowerCase());
+
+  const hasEq = parts.some(p => p.includes('='));
+
+  if(hasEq){
+    // Each part can be either a bare term or field=value
+    const checks = parts.map(part => {
+      const ei = part.indexOf('=');
+      if(ei === -1) return {type:'text', re: makeRe(part)} as const;
+      const field = part.slice(0, ei);
+      const val   = part.slice(ei + 1);
+      const re    = val ? makeRe(val, true) : null;
+      return {type:'field', field, val, re} as const;
+    });
+    return results.filter((item, i) => {
+      const s = idx[i];
+      return checks.every(c => {
+        if(c.type === 'text') return c.re.test(s);
+        const actual = getNested(item, c.field);
+        if(actual == null) return false;
+        if(!c.val) return true;
+        return c.re!.test(String(actual));
       });
     });
   }
-  // single term — handle regex or substring, respect wholeWord/case
+
+  if(parts.length > 1){
+    // Multiple bare words — all must appear (AND)
+    const res = parts.map(w => makeRe(w));
+    return results.filter((_, i) => res.every(re => re.test(idx[i])));
+  }
+
+  // Single term — regex or substring
   try{
     if(useRegex){
-      const flags=caseSensitive?"":"i";
-      const pattern = fText.startsWith("/") && fText.endsWith("/") && fText.length>1 ? fText.slice(1,-1) : fText;
-      const re=new RegExp(pattern, flags);
-      return results.filter((item:any)=>re.test(JSON.stringify(item)));
+      const flags = caseSensitive ? '' : 'i';
+      const pattern = fText.startsWith('/') && fText.endsWith('/') && fText.length > 1 ? fText.slice(1,-1) : fText;
+      const re = new RegExp(pattern, flags);
+      return results.filter((_, i) => re.test(idx[i]));
     }
-    const targetTerm=fText;
-    if(wholeWord){
-      const esc=targetTerm.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-      const re=new RegExp("\\b"+esc+"\\b", caseSensitive?"":"i");
-      return results.filter((item:any)=>re.test(JSON.stringify(item)));
-    }
-    return results.filter((item:any)=>{
-      const j=JSON.stringify(item);
-      return caseSensitive?j.includes(targetTerm):j.toLowerCase().includes(targetTerm.toLowerCase());
-    });
+    const re = makeRe(fText);
+    return results.filter((_, i) => re.test(idx[i]));
   }catch{
-    return results.filter((item:any)=>JSON.stringify(item).toLowerCase().includes(fText.toLowerCase()));
+    const q = fText.toLowerCase();
+    return results.filter((_, i) => idx[i].includes(q));
   }
 }
 
@@ -720,261 +749,124 @@ function hlText(text:string,query:string, opts?:{caseSensitive?:boolean,wholeWor
   return nodes.length?nodes:text;
 }
 
-// JSONEditor wrapper for React — view-only, searchable, collapsible
-const JsonEditorViewer = React.forwardRef(function JsonEditorViewer({data}:{data:any;height?:number|string}, ref: any){
-  const containerRef = React.useRef<HTMLDivElement|null>(null);
-  const editorRef = React.useRef<any>(null);
+// Simple code-mode JSON view that highlights query matches and supports next/prev navigation.
+const CodeJsonView = React.forwardRef(function CodeJsonView({data,query,opts,onMatches,onActive}:{data:any,query:string,opts?:any,onMatches?:(n:number)=>void,onActive?:(i:number|null)=>void}, ref:any){
+  const contRef = useRef<HTMLDivElement|null>(null);
+  const [active, setActive] = useState<number|null>(null);
+  const formatted = React.useMemo(()=>{
+    try{return JSON.stringify(data,null,2);}catch{return String(data);} },[data]);
 
-  // Continuously enforce dark theme on CodeMirror DOM using MutationObserver.
-  // style.setProperty(prop, val, 'important') sets inline !important which beats any stylesheet.
-  useEffect(()=>{
-    const c = containerRef.current; if(!c) return;
-    const applyDark = ()=>{
-      (c.querySelectorAll(
-        '.CodeMirror,.CodeMirror-scroll,.CodeMirror-sizer,.CodeMirror-lines,.CodeMirror-code,.CodeMirror-wrap,.CodeMirror-vscrollbar,.CodeMirror-hscrollbar'
-      ) as NodeListOf<HTMLElement>).forEach(el=>{
-        el.style.setProperty('background','#1e1e1e','important');
-        el.style.setProperty('color','#d4d4d4','important');
-      });
-      (c.querySelectorAll(
-        '.CodeMirror-gutters,.CodeMirror-gutter,.CodeMirror-gutter-wrapper,.CodeMirror-gutter-elt'
-      ) as NodeListOf<HTMLElement>).forEach(el=>{
-        el.style.setProperty('background','#1e1e1e','important');
-        el.style.setProperty('border-color','#2d2d2d','important');
-      });
-      (c.querySelectorAll('.CodeMirror-linenumber') as NodeListOf<HTMLElement>).forEach(el=>{
-        el.style.setProperty('color','#858585','important');
-      });
-    };
-    const obs = new MutationObserver(applyDark);
-    obs.observe(c, {childList:true, subtree:true});
-    return ()=>obs.disconnect();
-  },[]);
-
-  useEffect(()=>{
-    let mounted = true;
-    if(!containerRef.current) return;
-    const opts = {
-      mode: 'code',
-      modes: ['code'],
-      mainMenuBar: false,
-      navigationBar: false,
-      statusBar: false,
-      search: false,
-      sortObjectKeys: false,
-    } as any;
-    import('jsoneditor').then(mod=>{
-      if(!mounted) return;
-      const Ctor = (mod && ((mod as any).default || mod));
-      try{
-        editorRef.current = new Ctor(containerRef.current, opts);
-        editorRef.current.set(data);
-      }catch(e){
-        console.warn('jsoneditor init failed',e);
-      }
-    }).catch(e=>{console.warn('jsoneditor import failed',e);});
-
-    return ()=>{mounted=false;try{editorRef.current && editorRef.current.destroy();}catch{} editorRef.current=null;};
-  }, []);
-
-  useEffect(()=>{
-    if(!editorRef.current) return;
-    try{editorRef.current.update ? editorRef.current.update(data) : editorRef.current.set(data);}catch{try{editorRef.current.set(data)}catch{}}
-  },[data]);
-
+  // expose methods to parent via ref
   React.useImperativeHandle(ref, ()=>({
-    format: ()=>{try{editorRef.current && editorRef.current.format();}catch{}},
-    compact: ()=>{try{editorRef.current && editorRef.current.compact();}catch{}},
-    toggleMode: ()=>{ /* code-only, no-op */ }
-  }),[data]);
+    format: ()=>{},
+    compact: ()=>{},
+    nextMatch: ()=>{ const marks = contRef.current?.querySelectorAll('mark')||[]; if(!marks.length) return; const idx = active==null?0:((active+1)%marks.length); setActive(idx); },
+    prevMatch: ()=>{ const marks = contRef.current?.querySelectorAll('mark')||[]; if(!marks.length) return; const idx = active==null?marks.length-1:((active-1+marks.length)%marks.length); setActive(idx); },
+    getMatchCount: ()=>{ return contRef.current?contRef.current.querySelectorAll('mark').length:0; }
+  }),[active]);
 
-  // theme overrides — VS Code dark+ palette
-  const css = `
-    /* ── base & font ──────────────────────────────────────────────────────── */
-    .jsoneditor, .jsoneditor * {
-      font-family: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, 'Courier New', monospace !important;
-      font-size: 12.5px !important;
-      line-height: 1.6 !important;
-    }
-    .jsoneditor {
-      background: #1e1e1e !important;
-      color: #d4d4d4 !important;
-      border: 1px solid #2d2d2d !important;
-      border-radius: 4px !important;
-      box-shadow: none !important;
-    }
-    /* hide built-in menu bar & status bar */
-    .jsoneditor .jsoneditor-menu,
-    .jsoneditor .jsoneditor-statusbar,
-    .jsoneditor .jsoneditor-buttons { display: none !important; }
-
-    /* ── tree view ────────────────────────────────────────────────────────── */
-    .jsoneditor .jsoneditor-tree,
-    .jsoneditor .jsoneditor-outer,
-    .jsoneditor .jsoneditor-treepath,
-    .jsoneditor .jsoneditor-tree table,
-    .jsoneditor .jsoneditor-tree td,
-    .jsoneditor .jsoneditor-tree tr      { background: #1e1e1e !important; border-color: #2d2d2d !important; }
-    .jsoneditor table.jsoneditor-tree    { background: #1e1e1e !important; }
-    /* property keys */
-    .jsoneditor .jsoneditor-field        { color: #9cdcfe !important; }
-    /* string values */
-    .jsoneditor .jsoneditor-value.jsoneditor-string  { color: #ce9178 !important; }
-    /* number values */
-    .jsoneditor .jsoneditor-value.jsoneditor-number  { color: #b5cea8 !important; }
-    /* boolean */
-    .jsoneditor .jsoneditor-value.jsoneditor-boolean { color: #569cd6 !important; }
-    /* null */
-    .jsoneditor .jsoneditor-value.jsoneditor-null    { color: #808080 !important; }
-    /* other values */
-    .jsoneditor .jsoneditor-value                    { color: #d4d4d4 !important; }
-    /* expand/collapse triangles — keep them visible */
-    .jsoneditor .jsoneditor-button       { color: #858585 !important; border: none !important; background: transparent !important; opacity: 1 !important; }
-    /* row hover */
-    .jsoneditor tr.jsoneditor-highlight td,
-    .jsoneditor tr.jsoneditor-selected td  { background: #2a2d2e !important; }
-    /* ellipsis / empty placeholder */
-    .jsoneditor .jsoneditor-ellipsis     { color: #858585 !important; }
-    .jsoneditor .jsoneditor-toggle       { color: #858585 !important; }
-    /* connector lines */
-    .jsoneditor .jsoneditor-connector svg line,
-    .jsoneditor .jsoneditor-connector    { stroke: #3c3c3c !important; border-color: #3c3c3c !important; }
-
-    /* ── code / CodeMirror view — high-specificity selectors to beat jsoneditor's own CSS ── */
-    .jsoneditor .jsoneditor-code                              { background: #1e1e1e !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror,
-    .jsoneditor .jsoneditor-code .CodeMirror-scroll           { background: #1e1e1e !important; color: #d4d4d4 !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror pre.CodeMirror-line,
-    .jsoneditor .jsoneditor-code .CodeMirror pre.CodeMirror-line-like { background: transparent !important; color: #d4d4d4 !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-gutters          { background: #1e1e1e !important; border-right: 1px solid #2d2d2d !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-linenumber       { color: #858585 !important; min-width: 28px !important; padding-right: 8px !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-activeline-background { background: #2a2d2e !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-selected,
-    .jsoneditor .jsoneditor-code .CodeMirror-focused .CodeMirror-selected { background: #264f78 !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-cursor           { border-left: 1.5px solid #aeafad !important; }
-    .jsoneditor .jsoneditor-code .CodeMirror-sizer,
-    .jsoneditor .jsoneditor-code .CodeMirror-lines,
-    .jsoneditor .jsoneditor-code .CodeMirror-code             { background: #1e1e1e !important; }
-
-    /* ── JSON syntax tokens (CodeMirror JSON mode) ────────────────────────── */
-    /* property keys  → light blue */
-    .cm-property                       { color: #9cdcfe !important; }
-    /* string values  → warm orange */
-    .cm-string                         { color: #ce9178 !important; }
-    /* numbers        → green */
-    .cm-number                         { color: #b5cea8 !important; }
-    /* true/false/null → blue keyword */
-    .cm-atom                           { color: #569cd6 !important; }
-    /* brackets, braces, colons, commas */
-    .cm-punctuation, .cm-bracket       { color: #808080 !important; }
-    /* error tokens */
-    .cm-error                          { color: #f44747 !important; background: transparent !important; }
-
-    /* search highlight */
-    .CodeMirror-searching              { background: #613315 !important; color: #ffd700 !important; }
-    .jsoneditor-search input           { background: #3c3c3c !important; color: #d4d4d4 !important; border: 1px solid #555 !important; border-radius: 3px !important; }
-    .jsoneditor-search button          { background: transparent !important; color: #9cdcfe !important; border: none !important; }
-  `;
-
+  // when query or content changes, update highlights and notify parent
   useEffect(()=>{
-    // inject/update global style — always overwrite so latest rules win, never remove on unmount
-    const id = 'aic-jsoneditor-theme';
-    if(typeof document==='undefined') return;
-    let s = document.getElementById(id) as HTMLStyleElement|null;
-    if(!s){ s = document.createElement('style') as HTMLStyleElement; s.id = id; document.head.appendChild(s); }
-    s.innerHTML = css;
-    // no cleanup — theme must stay global even when component unmounts
-  },[]);
+    const n = contRef.current ? contRef.current.querySelectorAll('mark').length : 0;
+    if(onMatches) onMatches(n);
+    if(n===0) { setActive(null); if(onActive) onActive(null); }
+    else if(active!=null){ const marks = contRef.current!.querySelectorAll('mark'); const a = Math.min(active, marks.length-1); setActive(a); if(onActive) onActive(a); }
+  },[query,formatted]);
+
+  // scroll active into view and style marks
+  useEffect(()=>{
+    const marks = contRef.current?.querySelectorAll('mark')||[];
+    marks.forEach((m,i)=>{ (m as HTMLElement).style.background = i===active? '#ffd54f' : '#0e639c'; (m as HTMLElement).style.color = i===active? '#000' : '#fff'; });
+    if(active!=null && marks[active]){
+      (marks[active] as HTMLElement).scrollIntoView({behavior:'smooth',block:'center'});
+    }
+  },[active]);
 
   return (
-    <div style={{display:'flex',flexDirection:'column',height:'100%',minHeight:0}}>
-      <div ref={containerRef} style={{flex:1,minHeight:0,height:'100%',overflow:'auto',border:'none',borderRadius:0,background:'#0b1220'}} />
+    <div ref={contRef} style={{height:'100%',overflow:'auto',padding:12,fontFamily:"'Cascadia Code', monospace",fontSize:12,color:'#d4d4d4',background:'#0b1220'}}>
+      <pre style={{whiteSpace:'pre-wrap',wordBreak:'break-word',margin:0}}>
+        { query ? hlText(formatted, query, opts) : formatted }
+      </pre>
     </div>
   );
 });
 
- 
 
 function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive, wholeWord, useRegex}){
   const[raw,setRaw]=useState("");
   const[parsed,setParsed]=useState<any>(null);
   const[pErr,setPErr]=useState("");
-  const[fText,setFText]=useState("");
   const[expIdx,setExpIdx]=useState<number|null>(null);
   const[showPaste,setShowPaste]=useState(false);
   const[viewMode,setViewMode]=useState<"cards"|"raw">("cards");
   const[showSug,setShowSug]=useState(false);
+  const[matchCount,setMatchCount]=useState<number>(0);
+  const[activeMatch,setActiveMatch]=useState<number|null>(null);
   const[sugIdx,setSugIdx]=useState(-1);
+
+  // filterQuery is the ONLY filter state — updated via debounce, never on every keystroke.
+  // The actual input text lives in the DOM (uncontrolled) so React re-renders zero times while typing.
+  const[filterQuery,setFilterQuery]=useState("");
+
   const fRef=useRef<HTMLInputElement>(null);
   const sugListRef=useRef<HTMLDivElement>(null);
-  const jeRef = useRef<any>(null);
+  const timerRef=useRef<number|undefined>(undefined);
+  const jeRef=useRef<any>(null);
   const active=liveResp||parsed;
-  
 
   function tryParse(s:string){
     try{const d=JSON.parse(s);setParsed(d);setPErr("");}
     catch(e:any){setPErr("Invalid JSON: "+e.message);setParsed(null);}
   }
-  // Stable results ref — prevents downstream useMemos from re-running on every render
+
   const results:any[]=React.useMemo(()=>Array.isArray(active)?active:(active?.result||[]),[active]);
 
-  // Debounce: input updates instantly, filtering runs 250ms after typing stops
-  const[debouncedFText,setDebouncedFText]=useState("");
-  useEffect(()=>{
-    const t=setTimeout(()=>setDebouncedFText(fText),250);
-    return()=>clearTimeout(t);
-  },[fText]);
+  // Pre-warm search index when results arrive — first keypress is instant.
+  useEffect(()=>{ getSearchIndex(results); },[results]);
 
-  const filtered:any[]=React.useMemo(()=>applyFilter(debouncedFText,results,{caseSensitive,wholeWord,useRegex}),[debouncedFText,results,caseSensitive,wholeWord,useRegex]);
+  // Filtering runs only after debounce — never per-keystroke.
+  const filtered:any[]=React.useMemo(()=>applyFilter(filterQuery,results,{caseSensitive,wholeWord,useRegex}),[filterQuery,results,caseSensitive,wholeWord,useRegex]);
 
   const evCounts:Record<string,number>=React.useMemo(()=>results.reduce((a:Record<string,number>,item:any)=>{
     const n=(item.payload&&item.payload.eventName)||(item.eventName)||"—";
     a[n]=(a[n]||0)+1;return a;
   },{}),[results]);
 
-  // Discover real paths from response sample + known catalog
-  const discoveredPaths=React.useMemo(()=>{
-    if(!results.length) return [] as string[];
-    return [...new Set(results.slice(0,5).flatMap((item:any)=>extractPaths(item)))] as string[];
-  },[results]);
-
-  const allPaths=React.useMemo(()=>[
-    ...new Set([...discoveredPaths,...FS.map(f=>f.path.replace(/^\//,"").replace(/\//g,"."))])
-  ],[discoveredPaths]);
-
-  function getSuggestions(){
-    if(!fText.trim()||fText.length<1) return [] as {label:string;hint:string;insert:string}[];
-    const parts=fText.split(/\s+/);
-    const currentPart=parts[parts.length-1];
-    if(!currentPart) return [];
-
-    const eqIdx=currentPart.indexOf("=");
-    if(eqIdx!==-1){
-      // after "=", suggest unique values for the field
-      const field=currentPart.slice(0,eqIdx);
-      const valQ=currentPart.slice(eqIdx+1).toLowerCase();
-      const vals=[...new Set(results.map((item:any)=>{
-        const v=getNested(item,field);
-        return v!=null?String(v):null;
-      }).filter((v):v is string=>v!=null&&v.toLowerCase().includes(valQ)))].slice(0,10);
-      const prefix=parts.slice(0,-1).join(" ")+(parts.length>1?" ":"");
-      return vals.map(v=>({label:v,hint:field+"="+v,insert:prefix+field+"="+v}));
-    }
-
-    // suggest field paths
-    const q=currentPart.toLowerCase();
+  // Suggestions computed from filterQuery (debounced) — NEVER per keystroke.
+  const sugs=React.useMemo(()=>{
+    if(!filterQuery.trim()) return [] as {label:string;hint:string;insert:string}[];
+    const parts=filterQuery.split(/\s+/);
+    const cur=parts[parts.length-1];
+    if(!cur) return [];
+    const q=cur.toLowerCase();
     const prefix=parts.slice(0,-1).join(" ")+(parts.length>1?" ":"");
-    return allPaths
-      .filter(p=>p.toLowerCase().includes(q)&&p!==currentPart)
+    return KNOWN_PATHS
+      .filter(p=>p.toLowerCase().includes(q)&&p!==cur)
       .slice(0,10)
-      .map(p=>({label:p,hint:"append = to filter by value, or press Enter to search",insert:prefix+p}));
+      .map(p=>({label:p,hint:"append = to filter by value",insert:prefix+p}));
+  },[filterQuery]);
+
+  // Commit a search value immediately (used by chip buttons, clear, Escape, applySug).
+  function setSearch(val:string){
+    if(timerRef.current) window.clearTimeout(timerRef.current);
+    if(fRef.current) fRef.current.value=val;
+    setFilterQuery(val);
+    setShowSug(false);setSugIdx(-1);
   }
 
-  const sugs=getSuggestions();
+  // Uncontrolled input handler — debounced 150ms, causes zero React work while typing.
+  function onFilterInput(e:React.FormEvent<HTMLInputElement>){
+    const v=(e.target as HTMLInputElement).value;
+    if(timerRef.current) window.clearTimeout(timerRef.current);
+    timerRef.current=window.setTimeout(()=>{
+      setFilterQuery(v);
+      setShowSug(!!v.trim());
+      setSugIdx(-1);
+    },150) as unknown as number;
+  }
 
   function applySug(s:{insert:string}){
-    setFText(s.insert);
-    setShowSug(false);setSugIdx(-1);
+    setSearch(s.insert);
     setTimeout(()=>fRef.current?.focus(),0);
   }
 
@@ -982,20 +874,18 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
     if(e.key==="ArrowDown"){
       e.preventDefault();
       if(!showSug&&sugs.length>0){setShowSug(true);setSugIdx(0);return;}
-      setSugIdx(i=>Math.min(i+1,sugs.length-1));
-      return;
+      setSugIdx(i=>Math.min(i+1,sugs.length-1));return;
     }
     if(e.key==="ArrowUp"){e.preventDefault();setSugIdx(i=>Math.max(i-1,-1));return;}
     if(e.key==="Enter"&&sugIdx>=0){e.preventDefault();applySug(sugs[sugIdx]);return;}
     if(e.key==="Tab"&&showSug&&sugs.length>0){e.preventDefault();applySug(sugs[sugIdx>=0?sugIdx:0]);return;}
     if(e.key==="Escape"){
       if(showSug){setShowSug(false);setSugIdx(-1);}
-      else setFText("");
+      else setSearch("");
       return;
     }
   }
 
-  // Scroll highlighted suggestion into view
   useEffect(()=>{
     if(sugIdx>=0&&sugListRef.current){
       const el=sugListRef.current.children[sugIdx] as HTMLElement|undefined;
@@ -1003,13 +893,14 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
     }
   },[sugIdx]);
 
+  useEffect(()=>{ return ()=>{ if(timerRef.current) window.clearTimeout(timerRef.current); }; },[]);
+
   const hasCookie=active&&!Array.isArray(active)&&active.pagedResultsCookie;
   const pagesLoaded=active&&!Array.isArray(active)&&active._pagesLoaded;
   const activeCount=active&&!Array.isArray(active)&&active.resultCount!=null?active.resultCount:results.length;
 
-  const isPending=fText!==debouncedFText;
-  const isEqMode=fText.includes("=");
-  const fValid=!isEqMode?(()=>{try{new RegExp(fText);return true;}catch{return false;}})():true;
+  const isEqMode=filterQuery.includes("=");
+  const fValid=!isEqMode?(()=>{try{new RegExp(filterQuery);return true;}catch{return false;}})():true;
 
   return(
     <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
@@ -1039,7 +930,7 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
             </div>
           )}
           {!liveResp&&<button onClick={()=>setShowPaste(p=>!p)} style={{display:"flex",alignItems:"center",gap:5,fontSize:10,padding:"3px 9px",borderRadius:5,border:"1px solid #1f2937",background:showPaste?"#1e3a5f":"none",color:showPaste?"#90cdf4":"#4a5568",cursor:"pointer"}}><Ic d={I.upload} sz={11} color={showPaste?"#90cdf4":"#4a5568"}/>{showPaste?"Hide":"Paste JSON"}</button>}
-          {active&&<button onClick={()=>{setRaw("");setParsed(null);setFText("");setExpIdx(null);}} style={{display:"flex",alignItems:"center",gap:5,fontSize:10,padding:"3px 9px",borderRadius:5,border:"1px solid #1f2937",background:"none",color:"#4a5568",cursor:"pointer"}}><Ic d={I.x} sz={11} color="#4a5568"/>Clear</button>}
+          {active&&<button onClick={()=>{setRaw("");setParsed(null);setSearch("");setExpIdx(null);}} style={{display:"flex",alignItems:"center",gap:5,fontSize:10,padding:"3px 9px",borderRadius:5,border:"1px solid #1f2937",background:"none",color:"#4a5568",cursor:"pointer"}}><Ic d={I.x} sz={11} color="#4a5568"/>Clear</button>}
         </div>
         {!liveResp&&(showPaste||!parsed)&&<textarea value={raw} onChange={e=>{setRaw(e.target.value);tryParse(e.target.value);}} placeholder={"{\n  \"result\": [...]\n}"} style={{...inp("100%"),height:80,resize:"none",fontFamily:"monospace",fontSize:11,padding:"8px",lineHeight:1.5,marginBottom:4}}/>}
         {pErr&&<div style={{display:"flex",alignItems:"center",gap:6,fontSize:11,color:"#fc8181",marginBottom:4}}><Ic d={I.info} sz={12} color="#fc8181"/>{pErr}</div>}
@@ -1055,7 +946,7 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
           ))}
           {pagesLoaded>1&&<div style={{background:"#252526",border:"1px solid #3c3c3c",padding:"2px 8px",fontSize:11}}><span style={{color:"#6d6d6d"}}>pages </span><span style={{color:"#9cdcfe",fontWeight:700}}>{pagesLoaded}</span></div>}
           {Object.entries(evCounts).slice(0,6).map(([n,c])=>(
-            <button key={n} onClick={()=>{setFText(p=>p===n?"":n);setShowSug(false);setSugIdx(-1);}} style={{background:fText===n?"#0e639c":"#2d2d2d",border:"1px solid "+(fText===n?"#569cd6":"#3c3c3c"),padding:"2px 8px",fontSize:10,color:fText===n?"#fff":"#9cdcfe",cursor:"pointer",fontFamily:"monospace"}}>{n} <span style={{color:fText===n?"#cdd8e3":"#6d6d6d"}}>×{c as number}</span></button>
+            <button key={n} onClick={()=>setSearch(filterQuery===n?"":n)} style={{background:filterQuery===n?"#0e639c":"#2d2d2d",border:"1px solid "+(filterQuery===n?"#569cd6":"#3c3c3c"),padding:"2px 8px",fontSize:10,color:filterQuery===n?"#fff":"#9cdcfe",cursor:"pointer",fontFamily:"monospace"}}>{n} <span style={{color:filterQuery===n?"#cdd8e3":"#6d6d6d"}}>×{c as number}</span></button>
           ))}
           {hasCookie&&<>
             <div style={{background:"#252526",border:"1px solid #3c3c3c",padding:"2px 8px",fontSize:11,display:"flex",alignItems:"center",gap:8}}>
@@ -1074,16 +965,15 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
             <span style={{position:"absolute",left:10,top:"50%",transform:"translateY(-50%)",pointerEvents:"none",zIndex:1}}><Ic d={I.search} sz={13} color="#4a5568"/></span>
             <input
               ref={fRef}
-              value={fText}
-              onChange={e=>{setFText(e.target.value);setShowSug(true);setSugIdx(-1);}}
-              onFocus={()=>setShowSug(true)}
+              defaultValue=""
+              onInput={onFilterInput}
               onBlur={()=>setTimeout(()=>{setShowSug(false);setSugIdx(-1);},180)}
               onKeyDown={handleKeyDown}
-              placeholder='Filter: plain text, regex (FAILED|ERROR), or field=value (payload.level=ERROR  payload.realm=/alpha)'
-              style={{...inp("100%"),paddingLeft:32,paddingRight:fText?30:10,fontSize:12,borderRadius:8,borderColor:fText&&!fValid?"#fc8181":"#1f2937",fontFamily:"monospace"}}
+              placeholder='Filter: text · field=value · regex (FAILED|ERROR) · space=AND'
+              style={{...inp("100%"),paddingLeft:32,paddingRight:filterQuery?30:10,fontSize:12,borderRadius:8,borderColor:filterQuery&&!fValid?"#fc8181":"#1f2937",fontFamily:"monospace"}}
             />
-            {fText&&(
-              <button onMouseDown={e=>{e.preventDefault();setFText("");setShowSug(false);fRef.current?.focus();}}
+            {filterQuery&&(
+              <button onMouseDown={e=>{e.preventDefault();setSearch("");fRef.current?.focus();}}
                 style={{position:"absolute",right:8,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",color:"#4a5568",cursor:"pointer",padding:2,display:"flex",alignItems:"center"}}>
                 <Ic d={I.x} sz={13} color="#4a5568"/>
               </button>
@@ -1092,7 +982,7 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
               <div ref={sugListRef} style={{position:"absolute",top:"calc(100% + 2px)",left:0,right:0,background:"#252526",border:"1px solid #569cd6",zIndex:200,boxShadow:"0 8px 24px #0008",maxHeight:240,overflowY:"auto"}}>
                 <div style={{padding:"4px 10px 3px",fontSize:10,color:"#6d6d6d",borderBottom:"1px solid #3c3c3c",display:"flex",alignItems:"center",gap:5}}>
                   <Ic d={I.info} sz={10} color="#6d6d6d"/>
-                  <span>{fText.includes("=")?`values for "${fText.split(/\s+/).at(-1)!.split("=")[0]}"`:discoveredPaths.length>0?"Paths from response":"Known fields"}</span>
+                  <span>{filterQuery.includes("=")?`values for "${filterQuery.split(/\s+/).at(-1)!.split("=")[0]}"` : "Known fields (CATALOG + schema)"}</span>
                   <span style={{marginLeft:"auto",color:"#3c3c3c"}}>↑↓ Tab/Enter Esc</span>
                 </div>
                 {sugs.map((s,i)=>(
@@ -1108,13 +998,12 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
               </div>
             )}
           </div>
-          {fText&&(
+          {filterQuery&&(
             <div style={{display:"flex",alignItems:"center",gap:8,marginTop:3}}>
               {!fValid&&<span style={{fontSize:10,color:"#f48771",display:"flex",alignItems:"center",gap:3}}><Ic d={I.info} sz={10} color="#f48771"/>invalid regex</span>}
-              {isPending&&<span style={{fontSize:10,color:"#6d6d6d"}}>filtering…</span>}
               <span style={{fontSize:10,color:filtered.length===0?"#f48771":"#9cdcfe",fontWeight:600}}>{filtered.length} / {results.length} shown</span>
               {isEqMode&&<span style={{fontSize:10,color:"#6d6d6d"}}>field=value · space for more conditions</span>}
-              {!isEqMode&&fValid&&<span style={{fontSize:10,color:"#6d6d6d"}}>{fText.split(/\s+/).length>1?"all-words":"regex"} mode</span>}
+              {!isEqMode&&fValid&&<span style={{fontSize:10,color:"#6d6d6d"}}>{filterQuery.split(/\s+/).length>1?"all-words":"substring/regex"} mode</span>}
             </div>
           )}
         </div>
@@ -1130,14 +1019,21 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
                 <button onClick={()=>(jeRef.current as any)?.compact?.()} style={{padding:"4px 9px",borderRadius:5,border:"1px solid #2d3748",background:"#1a202c",color:"#f6ad55",cursor:"pointer",fontSize:11}}>Compact</button>
               </div>
               <div style={{display:"flex",alignItems:"center",gap:8}}>
-                {debouncedFText&&<span style={{fontSize:10,color:"#dcdcaa"}}>{filtered.length}/{results.length} matched</span>}
-                {isPending&&<span style={{fontSize:10,color:"#4a5568"}}>filtering…</span>}
-                <CopyBtn text={JSON.stringify(debouncedFText?{...active,result:filtered}:active,null,2)} label="Copy all"/>
+                {filterQuery&&<span style={{fontSize:10,color:"#dcdcaa"}}>{filtered.length}/{results.length} matched</span>}
+                {/* search navigation */}
+                {matchCount>0 && (
+                  <div style={{display:'flex',alignItems:'center',gap:6,paddingLeft:6}}>
+                    <button onClick={()=> (jeRef.current as any)?.prevMatch?.()} style={{padding:'4px 8px',borderRadius:4,border:'1px solid #2d3748',background:'#111827',color:'#d4d4d4',cursor:'pointer'}}>&lt;</button>
+                    <button onClick={()=> (jeRef.current as any)?.nextMatch?.()} style={{padding:'4px 8px',borderRadius:4,border:'1px solid #2d3748',background:'#111827',color:'#d4d4d4',cursor:'pointer'}}>&gt;</button>
+                    <span style={{fontSize:11,color:'#9cdcfe'}}>{activeMatch!=null?activeMatch+1:0}/{matchCount}</span>
+                  </div>
+                )}
+                <CopyBtn text={JSON.stringify(filterQuery?{...active,result:filtered}:active,null,2)} label="Copy all"/>
               </div>
             </div>
             {/* editor takes all remaining vertical space */}
             <div style={{flex:1,minHeight:0,overflow:"hidden"}}>
-              <JsonEditorViewer ref={jeRef} data={debouncedFText?{...active,result:filtered}:active} height="100%" />
+              <CodeJsonView ref={jeRef} data={filterQuery?{...active,result:filtered}:active} query={filterQuery} opts={{caseSensitive,wholeWord,useRegex}} onMatches={(n:number)=>setMatchCount(n)} onActive={(i:number|null)=>setActiveMatch(i)} />
             </div>
           </div>
         ) : (
@@ -1180,7 +1076,7 @@ function RespViewer({inp,fetchNextPage,liveResp,running,progress, caseSensitive,
                         ))}
                       </div>
                       {/* full payload */}
-                      <pre style={{margin:0,padding:"10px 14px",fontSize:10,color:"#d4d4d4",whiteSpace:"pre-wrap",wordBreak:"break-all",maxHeight:360,overflowY:"auto",background:"#0a0e16",lineHeight:1.6}}>{hlText(JSON.stringify(p,null,2),debouncedFText,{caseSensitive,wholeWord,useRegex})}</pre>
+                      <pre style={{margin:0,padding:"10px 14px",fontSize:10,color:"#d4d4d4",whiteSpace:"pre-wrap",wordBreak:"break-all",maxHeight:360,overflowY:"auto",background:"#0a0e16",lineHeight:1.6}}>{hlText(JSON.stringify(p,null,2),filterQuery,{caseSensitive,wholeWord,useRegex})}</pre>
                     </div>
                   )}
                 </div>
@@ -1205,23 +1101,40 @@ function DropZone({groupId,onDrop,isEmpty}){
 }
 function CondNode({node,onDelete,onUpdate,onMove,onExplain,isFirst,isLast}){
   const f=node.filter;
-  const[ep,setEp]=useState(f.path||"");const[eo,setEo]=useState(f.op||"eq");const[ev,setEv]=useState(f.val??"");const[sug,setSug]=useState(false);
+  const[ep,setEp]=useState(f.path||"");const[eo,setEo]=useState(f.op||"eq");const[ev,setEv]=useState(f.val??"");const[sug,setSug]=useState(false);const[sidx,setSidx]=useState(-1);
+  const sugListRef=React.useRef<HTMLDivElement>(null);
   const err=valCond({path:ep,op:eo,val:ev});
-  const sugs=sug&&ep?FS.filter(s=>s.path.toLowerCase().includes(ep.toLowerCase())&&s.path!==ep).slice(0,8):[];
+  const sugs=sug&&ep?FS.filter(s=>s.path.toLowerCase().includes(ep.toLowerCase())&&s.path!==ep).slice(0,12):[];
   function commit(p,o,v){const fp=p??ep;const fo=o??eo;const fv=fo==="pr"?"":(v??ev);const nv=!isNaN(fv)&&fv!==""?Number(fv):fv;onUpdate(node.id,n=>({...n,filter:{path:fp,op:fo,val:nv}}));}
+  function pickSug(s){setEp(s.path);setSug(false);setSidx(-1);commit(s.path,null,null);}
+  function onPathKeyDown(e){
+    if(!sug||sugs.length===0){if(e.key==="ArrowDown"){setSug(true);setSidx(0);e.preventDefault();}return;}
+    if(e.key==="ArrowDown"){e.preventDefault();setSidx(i=>Math.min(i+1,sugs.length-1));return;}
+    if(e.key==="ArrowUp"){e.preventDefault();setSidx(i=>Math.max(i-1,-1));return;}
+    if(e.key==="Enter"&&sidx>=0){e.preventDefault();pickSug(sugs[sidx]);return;}
+    if(e.key==="Tab"){e.preventDefault();pickSug(sugs[sidx>=0?sidx:0]);return;}
+    if(e.key==="Escape"){setSug(false);setSidx(-1);}
+  }
+  React.useEffect(()=>{
+    if(sidx>=0&&sugListRef.current){
+      const el=sugListRef.current.children[sidx] as HTMLElement|undefined;
+      el?.scrollIntoView({block:"nearest"});
+    }
+  },[sidx]);
   return<div style={{background:node.negated?"#2d1f2d":"#0d1117",border:"1px solid "+(err?"#744210":node.negated?"#553c7b":"#1f2937"),borderRadius:7,padding:"5px 8px",marginBottom:3}}>
     <div style={{display:"flex",alignItems:"center",gap:5}}>
       <span style={{color:"#374151",cursor:"grab",userSelect:"none",flexShrink:0}}>⠿</span>
       {node.negated&&<span style={{fontSize:9,color:"#f687b3",background:"#553c7b44",borderRadius:4,padding:"1px 4px",flexShrink:0}}>NOT</span>}
       <div style={{flex:2,position:"relative"}}>
-        <input value={ep} onChange={e=>setEp(e.target.value)} onFocus={()=>setSug(true)} onBlur={()=>{setTimeout(()=>setSug(false),150);commit(ep,null,null);}}
+        <input value={ep} onChange={e=>{setEp(e.target.value);setSidx(-1);setSug(true);}} onFocus={()=>{setSug(true);setSidx(-1);}} onBlur={()=>{setTimeout(()=>{setSug(false);setSidx(-1);},180);commit(ep,null,null);}} onKeyDown={onPathKeyDown}
           placeholder="/payload/..." style={{width:"100%",boxSizing:"border-box",background:"transparent",border:"none",borderBottom:"1px solid "+(err?"#744210":"#2d3748"),color:"#90cdf4",fontSize:11,padding:"2px 4px",outline:"none",fontFamily:"monospace"}}/>
-        {sugs.length>0&&<div style={{position:"absolute",top:"100%",left:0,right:0,background:"#1a202c",border:"1px solid #4299e1",borderRadius:6,zIndex:100,boxShadow:"0 8px 24px #000c",maxHeight:260,overflowY:"auto"}}>
-          {sugs.map(s=><div key={s.path} onMouseDown={()=>{setEp(s.path);setSug(false);commit(s.path,null,null);}}
-            style={{padding:"6px 10px",cursor:"pointer",borderBottom:"1px solid #111827"}} onMouseOver={e=>e.currentTarget.style.background="#1e3a5f"} onMouseOut={e=>e.currentTarget.style.background="none"}>
+        {sug&&sugs.length>0&&<div ref={sugListRef} style={{position:"absolute",top:"100%",left:0,right:0,background:"#1a202c",border:"1px solid #4299e1",borderRadius:6,zIndex:100,boxShadow:"0 8px 24px #000c",maxHeight:260,overflowY:"auto"}}>
+          {sugs.map((s,i)=><div key={s.path} onMouseDown={e=>{e.preventDefault();pickSug(s);}}
+            style={{padding:"6px 10px",cursor:"pointer",borderBottom:"1px solid #111827",background:i===sidx?"#1e3a5f":"transparent"}} onMouseEnter={()=>setSidx(i)}>
             <div style={{display:"flex",alignItems:"center",gap:6}}>
               <span style={{fontSize:10,background:"#2d3748",color:"#718096",borderRadius:3,padding:"1px 5px",flexShrink:0}}>{s.group}</span>
-              <span style={{fontSize:11,color:"#90cdf4",fontFamily:"monospace",flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.path}</span>
+              <span style={{fontSize:11,color:i===sidx?"#9cdcfe":"#90cdf4",fontFamily:"monospace",flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.path}</span>
+              {i===sidx&&<span style={{fontSize:10,color:"#569cd6",flexShrink:0}}>↵</span>}
             </div>
             <div style={{fontSize:10,color:"#4a5568",marginTop:2}}>{s.hint}</div>
           </div>)}

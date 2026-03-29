@@ -3,15 +3,15 @@
   --ui-font-size: 13px;
   --code-font-family: ui-monospace, Consolas, monospace;
   --ui-font-weight: 400;
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
+  --text: #c9d1d9;
+  --text-h: #ffffff;
+  --bg: #0f1117;
+  --border: #232528;
+  --code-bg: #0b1220;
+  --accent: #007acc;
+  --accent-bg: rgba(0, 122, 204, 0.12);
+  --accent-border: rgba(0, 122, 204, 0.28);
+  --social-bg: rgba(20, 22, 26, 0.4);
   --shadow:
     rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
 
@@ -34,6 +34,12 @@
   @media (max-width: 1024px) {
     font-size: 16px;
   }
+}
+
+/* input focus for app-wide components */
+input:focus, textarea:focus, select:focus {
+  outline: 1px solid var(--accent);
+  box-shadow: 0 0 0 4px rgba(0,122,204,0.06);
 }
 
 /* Font size presets applied via body[data-font-size] attribute (JS toggles this) */
